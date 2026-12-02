@@ -12,6 +12,4 @@ __pycache__/
 .coverage
 test-results/
 playwright-report/
-uv.lock
-pnpm-lock.yaml
 .DS_Store
