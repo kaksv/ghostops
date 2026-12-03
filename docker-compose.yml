@@ -1,0 +1,108 @@
+name: ghostops
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ghostops
+      POSTGRES_PASSWORD: ghostops
+      POSTGRES_DB: ghostops
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ghostops"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollamadata:/root/.ollama
+
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: 1 # list/inspect only; lifecycle ops still needed by agent
+      POST: 1
+      IMAGES: 0
+      BUILD: 0
+      COMMIT: 0
+      EXEC: 0
+      SWARM: 0
+      SYSTEM: 0
+      VOLUMES: 0
+      NETWORKS: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "127.0.0.1:2375:2375" # host-side debugging only, loopback
+
+  api:
+    build: ./apps/api
+    environment:
+      GHOSTOPS_DATABASE_URL: postgresql+psycopg://ghostops:ghostops@postgres:5432/ghostops
+      GHOSTOPS_JWT_SECRET: ${GHOSTOPS_JWT_SECRET:-dev-secret-change-me}
+      GHOSTOPS_AI_PROVIDER: ${GHOSTOPS_AI_PROVIDER:-ollama}
+      GHOSTOPS_OLLAMA_BASE_URL: http://ollama:11434
+      GHOSTOPS_OLLAMA_MODEL: ${GHOSTOPS_OLLAMA_MODEL:-llama3.2}
+      GHOSTOPS_CHAOS_HARNESS_URL: http://chaos-harness:9000
+      GHOSTOPS_BOOTSTRAP: "1"
+      GHOSTOPS_ENROLLMENT_OUT: /data/enrollment-token
+      GHOSTOPS_CORS_ORIGINS: '["http://localhost:3000"]'
+    volumes:
+      - shared:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+
+  chaos-harness:
+    build: ./chaos-lab/harness
+    environment:
+      CHAOS_DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "127.0.0.1:9000:9000"
+
+  demo-api:
+    build: ./chaos-lab/demo-api
+    labels:
+      ghostops.chaos-allowed: "true"
+    ports:
+      - "127.0.0.1:18080:8000"
+
+  demo-worker:
+    build: ./chaos-lab/demo-worker
+    labels:
+      ghostops.chaos-allowed: "true"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  agent:
+    build: ./agents/ghost-agent
+    environment:
+      GHOSTOPS_CONTROL_PLANE_URL: http://api:8000/api/v1
+      GHOSTOPS_ENROLLMENT_TOKEN_FILE: /data/enrollment-token
+      GHOSTOPS_AGENT_NAME: ghost-agent-1
+      GHOSTOPS_INTERVAL: "5"
+      GHOSTOPS_DOCKER_HOST: tcp://socket-proxy:2375
+      GHOSTOPS_WATCH_CONTAINERS: demo-api,demo-worker
+      GHOSTOPS_HTTP_CHECKS: demo-api=http://demo-api:8000/health
+      GHOSTOPS_TOKEN_FILE: /data/agent-token
+    volumes:
+      - shared:/data
+    depends_on:
+      - api
+      - socket-proxy
+      - demo-api
+
+volumes:
+  pgdata:
+  ollamadata:
+  shared:

@@ -1,4 +1,5 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -18,6 +19,9 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if settings.is_production and settings.jwt_secret == "dev-secret-change-me":
         raise RuntimeError("GHOSTOPS_JWT_SECRET must be overridden in production")
+    if os.environ.get("GHOSTOPS_BOOTSTRAP") == "1":
+        from .bootstrap import run_bootstrap
+        run_bootstrap()
     yield
 
 

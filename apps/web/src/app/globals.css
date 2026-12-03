@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  --background: #08090D;
+  --surface: #11131A;
+  --border: #272B38;
+  --primary: #8B5CF6;
+  --healthy: #22C55E;
+  --warning: #F59E0B;
+  --critical: #EF4444;
+  --text: #F4F4F5;
+  --muted: #8B8D98;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-card: var(--surface);
+  --color-border-subtle: var(--border);
+  --color-primary: var(--primary);
+  --color-healthy: var(--healthy);
+  --color-warning: var(--warning);
+  --color-critical: var(--critical);
+  --color-foreground: var(--text);
+  --color-muted: var(--muted);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--text);
+  font-family: var(--font-geist-sans), Inter, system-ui, sans-serif;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.glow {
+  box-shadow: 0 0 40px rgba(139, 92, 246, 0.15);
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
