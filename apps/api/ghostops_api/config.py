@@ -35,11 +35,22 @@ class Settings(BaseSettings):
     # AI
     ai_provider: str = "ollama"  # ollama | openai | none
     ollama_base_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "qwen2.5:1.5b"
+    ollama_temperature: float = 0.1
+    ollama_num_ctx: int = 4096
+    ollama_num_predict: int = 512
+    ai_timeout_seconds: int = 120
+    ai_concurrency: int = 1
     openai_base_url: str = ""
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
-    ai_timeout_seconds: int = 20
+
+    # Diagnosis queue / worker
+    job_max_attempts: int = 3
+    job_lease_seconds: int = 300
+    job_backoff_base_seconds: int = 30
+    worker_poll_seconds: float = 1.0
+    worker_id: str = "worker-1"
 
     # Agent command channel
     command_poll_seconds: int = 5

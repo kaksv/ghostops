@@ -50,13 +50,51 @@ export function IncidentDetail() {
 
       {data.diagnosis && (
         <section className="card p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <h2 className="font-semibold">AI Diagnosis</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="font-semibold">
+              {data.diagnosis.engine.startsWith("ai") ? "AI Diagnosis" : "Rule-based Diagnosis"}
+            </h2>
             <span className={`text-xs px-2 py-0.5 rounded-full ${data.diagnosis.engine.startsWith("ai") ? "bg-primary/20 text-primary" : "bg-border-subtle text-muted"}`}>
               {data.diagnosis.engine}
+              {data.diagnosis.model ? ` · ${data.diagnosis.model}` : ""}
             </span>
-            <span className="text-xs text-muted">confidence: {(data.diagnosis.confidence * 100).toFixed(0)}% (heuristic)</span>
+            {data.diagnosis.provisional && (
+              <span className="text-xs px-2 py-0.5 rounded-full bg-warning/20 text-warning">
+                provisional — AI pending
+              </span>
+            )}
+            <span className="text-xs text-muted">
+              confidence: {(data.diagnosis.confidence * 100).toFixed(0)}% (heuristic)
+            </span>
+            {data.diagnosis.inference_ms != null && (
+              <span className="text-xs text-muted">
+                inference: {data.diagnosis.inference_ms}ms
+              </span>
+            )}
+            {data.diagnosis.fallback_reason && (
+              <span className="text-xs px-2 py-0.5 rounded-full bg-critical/20 text-critical">
+                fallback: {data.diagnosis.fallback_reason}
+              </span>
+            )}
           </div>
+          {data.ai_status && data.ai_status.status !== "succeeded" && (
+            <div className="text-xs text-muted flex items-center gap-2">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+              AI enrichment: {data.ai_status.status}
+              {data.ai_status.attempts > 0 && ` (attempt ${data.ai_status.attempts}/${data.ai_status.max_attempts})`}
+              {data.ai_status.fallback_reason && ` — ${data.ai_status.fallback_reason}`}
+            </div>
+          )}
+          {data.resolution_mode && (
+            <div className="text-xs">
+              <span className="text-muted">resolution: </span>
+              <span className={data.resolution_mode === "automated" ? "text-healthy" : "text-warning"}>
+                {data.resolution_mode === "automated"
+                  ? "verified automated recovery"
+                  : "manual restoration"}
+              </span>
+            </div>
+          )}
           <div>
             <div className="text-sm font-medium text-muted mb-1">Probable root cause</div>
             <p className="text-sm">{data.diagnosis.probable_root_cause}</p>

@@ -1,0 +1,82 @@
+# VPS overlay — apply on top of docker-compose.prod.yml:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.vps.yml \
+#     --env-file /opt/ghostops/.env up -d --build
+#
+# IMPORTANT: never stop, restart or modify DeepSeek, Logos or any
+# unrelated service on this host. This overlay touches only GhostOps
+# services. It attaches to deephost_deephost_net for Ollama access only.
+# No GhostOps service is on the same network as DeepSeek/Logos data planes.
+
+name: ghostops
+
+services:
+  api:
+    ports:
+      # Production VPS uses port 8100 (nginx upstream)
+      - "127.0.0.1:8100:8000"
+    environment:
+      GHOSTOPS_OLLAMA_BASE_URL: "http://deephost-ollama-1:11434"
+      GHOSTOPS_OLLAMA_MODEL: "qwen2.5:1.5b"
+      GHOSTOPS_OLLAMA_TEMPERATURE: "0.1"
+      GHOSTOPS_OLLAMA_NUM_CTX: "4096"
+      GHOSTOPS_OLLAMA_NUM_PREDICT: "512"
+      GHOSTOPS_AI_TIMEOUT_SECONDS: "120"
+      GHOSTOPS_AI_PROVIDER: "ollama"
+    networks:
+      - default
+      - ollama_access   # read-only path to the shared Ollama instance
+
+  worker:
+    build: ./apps/api
+    command: ["uv", "run", "--no-sync", "python", "-m", "ghostops_api.worker"]
+    restart: unless-stopped
+    init: true
+    environment:
+      GHOSTOPS_DATABASE_URL: "postgresql+psycopg://ghostops:${POSTGRES_PASSWORD}@postgres:5432/ghostops"
+      GHOSTOPS_JWT_SECRET: "${GHOSTOPS_JWT_SECRET}"
+      GHOSTOPS_AI_PROVIDER: "ollama"
+      GHOSTOPS_OLLAMA_BASE_URL: "http://deephost-ollama-1:11434"
+      GHOSTOPS_OLLAMA_MODEL: "qwen2.5:1.5b"
+      GHOSTOPS_OLLAMA_TEMPERATURE: "0.1"
+      GHOSTOPS_OLLAMA_NUM_CTX: "4096"
+      GHOSTOPS_OLLAMA_NUM_PREDICT: "512"
+      GHOSTOPS_AI_TIMEOUT_SECONDS: "120"
+      GHOSTOPS_AI_CONCURRENCY: "1"
+      GHOSTOPS_WORKER_ID: "vps-worker-1"
+      GHOSTOPS_JOB_MAX_ATTEMPTS: "3"
+      GHOSTOPS_JOB_LEASE_SECONDS: "300"
+      GHOSTOPS_JOB_BACKOFF_BASE_SECONDS: "30"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    depends_on:
+      - postgres
+    networks:
+      - default
+      - ollama_access
+
+  # Remove the exposed-to-loopback port from the base compose
+  # (the base publishes 8000; the VPS uses 8100 from the override above)
+  postgres:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+
+  agent:
+    environment:
+      GHOSTOPS_CONTROL_PLANE_URL: "http://api:8000/api/v1"
+      GHOSTOPS_AGENT_NAME: "vps-agent-1"
+      GHOSTOPS_INTERVAL: "5"
+
+networks:
+  default:
+  ollama_access:
+    # Connect to the existing deephost network where Ollama lives.
+    # GhostOps services only JOIN this network; they never create or
+    # modify it.
+    external: true
+    name: deephost_deephost_net

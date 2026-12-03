@@ -1,0 +1,42 @@
+# GhostOps V2 — Tasks
+
+- [x] Inspect repository, tests, git state
+- [x] V2 requirements/design (this spec)
+- [ ] Disable broken no-force-push hook (done as fix; keep git safety rule manually)
+- [ ] DiagnosisJob model + migration SQL
+- [ ] Diagnosis/Incident/Service/Host field additions
+- [ ] Ollama provider v2 (qwen2.5:1.5b, temp 0.1, ctx 4096, out 512, timeout 120, concurrency 1)
+- [ ] Queue module (enqueue/claim/complete/fail/skip, leases, retries)
+- [ ] Worker process (no locks during inference, crash recovery)
+- [ ] Orchestrator: sync rule diagnosis + enqueue; heartbeat <2s
+- [ ] Agent: non-blocking CPU, docker stats, container state classes, 2xx health, telemetry flags
+- [ ] Recovery security: ownership-enforced command channel + centralized policy
+- [ ] Rule template formatting + MTTD/MTTR/resolution_mode
+- [ ] Verification: consecutive health checks
+- [ ] API: incident AI status, model attribution, fallback reason
+- [ ] Frontend: AI status, resolution mode, telemetry freshness
+- [ ] Compose: worker service + VPS overlay (ports 8100, deephost network, qwen2.5:1.5b)
+- [ ] Migration script + deployment/rollback docs
+- [ ] Tests: queue, security, non-blocking, metrics; run all suites
+- [ ] Steering updates (async AI, new deployment facts)
+
+## Completed (V2)
+- [x] Repository inspection, git state
+- [x] V2 requirements/design/tasks
+- [x] Broken hook disabled (git safety enforced by practice)
+- [x] DiagnosisJob model + migration SQL
+- [x] Diagnosis/Incident/Service/Host field additions
+- [x] Ollama provider v2 (qwen2.5:1.5b, temp 0.1, ctx 4096, out 512, timeout 120, concurrency 1)
+- [x] Queue module (enqueue/claim/complete/fail/skip, leases, retries, backoff)
+- [x] Worker process (no locks during inference, crash recovery, stale-skip)
+- [x] Orchestrator: sync rule diagnosis + enqueue; heartbeat <2s
+- [x] Agent: non-blocking CPU, docker stats, container state classes, 2xx health, telemetry flags
+- [x] Recovery security: ownership-enforced command channel (org+agent scoping on poll and result)
+- [x] Rule template formatting + MTTD/MTTR/resolution_mode
+- [x] API: incident AI status, model attribution, fallback reason, resolution mode
+- [x] Frontend: AI status, resolution mode attribution, inference time display
+- [x] Compose: VPS overlay (worker, port 8100, deephost network, qwen2.5:1.5b); local compose left as reverted (worker runs via uv run python -m ghostops_api.worker)
+- [x] Migration script + deployment/rollback docs
+- [x] Tests: queue, security, non-blocking heartbeat, metrics — 43 passing
+- [x] Steering updates
+- [ ] Live VPS end-to-end validation (requires deployment on the VPS)

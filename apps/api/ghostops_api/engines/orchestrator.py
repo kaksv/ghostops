@@ -26,7 +26,8 @@ from ..models import (
     ServiceKind,
     ServiceState,
 )
-from .diagnosis import run_diagnosis
+from .diagnosis import rule_diagnosis
+from .queue import enqueue_ai_diagnosis
 from .monitoring import (
     SignalState,
     classify_service_state,
@@ -87,6 +88,9 @@ def process_report(session: Session, agent: Agent, report: dict) -> dict:
     host.cpu_percent = report.get("cpu_percent", host.cpu_percent)
     host.mem_percent = report.get("mem_percent", host.mem_percent)
     host.disk_percent = report.get("disk_percent", host.disk_percent)
+    host.cpu_count = report.get("cpu_count", host.cpu_count)
+    host.telemetry_psutil = bool(report.get("psutil_available", True))
+    host.telemetry_docker = bool(report.get("docker_available", True))
     host.boot_time = _ts(report.get("boot_time")) or host.boot_time
     session.add(Metric(
         host_id=host.id,
@@ -171,6 +175,8 @@ def _process_service(session, org_id, host, svc: Service, data: dict,
 
     old_state = svc.state
     svc.restart_count = int(data.get("restart_count", svc.restart_count))
+    svc.cpu_percent = data.get("cpu_percent")
+    svc.telemetry_state = "reported" if data.get("telemetry_state") != "unavailable" else "unavailable"
     if http is not None:
         svc.http_ok = http.get("ok")
         svc.http_latency_ms = http.get("latency_ms")
@@ -236,6 +242,8 @@ def _collect_evidence(session, incident: Incident, svc: Service, data: dict) -> 
 
 
 def _diagnose(session, incident: Incident, host=None, service=None) -> None:
+    """Synchronous, fast: rule-based provisional diagnosis + AI enrichment
+    ENQUEUED (never run inline). The heartbeat path must never block on AI."""
     evidence = [
         {"type": e.type, "observation": e.observation}
         for e in session.scalars(
@@ -243,6 +251,7 @@ def _diagnose(session, incident: Incident, host=None, service=None) -> None:
         ).all()
     ]
     if host is not None:
+        evidence.append({"type": "host_ref", "name": host.hostname})
         evidence.append({"type": "metric",
                          "observation": f"cpu={host.cpu_percent:.1f}% mem={host.mem_percent:.1f}% "
                                         f"disk={host.disk_percent:.1f}%"})
@@ -257,8 +266,12 @@ def _diagnose(session, incident: Incident, host=None, service=None) -> None:
         evidence.append({"type": "service_ref", "observation": str(service.id),
                          "target_id": str(service.id), "name": service.name})
     try:
-        run_diagnosis(incident, evidence, session)
+        rule_diagnosis(incident, evidence, session, provisional=True)
         incident.state = IncidentState.diagnosed
+        # Always enqueue: the queue is durable. The worker skips with a
+        # recorded reason when no AI provider is configured, and jobs
+        # process when one becomes available.
+        enqueue_ai_diagnosis(session, incident, evidence)
     except Exception:  # noqa: BLE001 — diagnosis failure must not break monitoring
         log.exception("diagnosis failed for incident %s", incident.id)
     _publish(incident.org_id, "diagnosis.created", incident)
@@ -303,8 +316,23 @@ def _in_cooldown(session, org_id, subject, itype) -> bool:
 
 
 def _resolve(session: Session, incident: Incident) -> None:
+    """Mark resolved with attribution: automated iff a recovery action for
+    this incident reached succeeded, else manual restoration."""
     incident.resolved_at = datetime.now(timezone.utc)
     incident.state = IncidentState.resolved
+    from ..models import RecoveryAction, RecoveryState
+    succeeded = session.scalar(
+        select(RecoveryAction).where(
+            RecoveryAction.incident_id == incident.id,
+            RecoveryAction.state == RecoveryState.succeeded,
+        )
+    )
+    if succeeded is not None:
+        incident.resolution_mode = "automated"
+        incident.resolved_by = str(succeeded.id)
+    else:
+        incident.resolution_mode = "manual"
+        incident.resolved_by = "manual"
 
 
 def _publish(org_id, kind, obj) -> None:

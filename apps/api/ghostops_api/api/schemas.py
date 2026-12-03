@@ -38,6 +38,9 @@ class HeartbeatReport(BaseModel):
     cpu_percent: float = Field(ge=0, le=100)
     mem_percent: float = Field(ge=0, le=100)
     disk_percent: float = Field(ge=0, le=100)
+    cpu_count: int | None = None
+    psutil_available: bool = True
+    docker_available: bool = True
     net: dict = Field(default_factory=dict)
     containers: list[dict] = Field(default_factory=list)
     http_checks: list[dict] = Field(default_factory=list)

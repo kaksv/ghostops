@@ -59,9 +59,25 @@ export type Incident = {
   severity: string | null;
   detected_at: string;
   resolved_at: string | null;
+  resolution_mode: string | null;
+  resolved_by: string | null;
+  ai_status: {
+    status: string;
+    model: string | null;
+    engine: string | null;
+    inference_ms: number | null;
+    fallback_reason: string | null;
+    attempts: number;
+    max_attempts: number;
+    error: string | null;
+  } | null;
   diagnosis: {
     id: string;
     engine: string;
+    model: string;
+    provisional: boolean;
+    fallback_reason: string | null;
+    inference_ms: number | null;
     summary: string;
     severity: string;
     probable_root_cause: string;

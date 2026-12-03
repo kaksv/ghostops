@@ -183,6 +183,10 @@ class Host(Base, TimestampMixin):
     cpu_percent: Mapped[float] = mapped_column(Float, default=0.0)
     mem_percent: Mapped[float] = mapped_column(Float, default=0.0)
     disk_percent: Mapped[float] = mapped_column(Float, default=0.0)
+    # V2 additions
+    cpu_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    telemetry_psutil: Mapped[bool] = mapped_column(Boolean, default=True)
+    telemetry_docker: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 class Service(Base, TimestampMixin):
@@ -199,6 +203,9 @@ class Service(Base, TimestampMixin):
     last_check: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     http_ok: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     http_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # V2 additions
+    cpu_percent: Mapped[float | None] = mapped_column(Float, nullable=True)  # per-container
+    telemetry_state: Mapped[str | None] = mapped_column(String(20), nullable=True)  # reported | unavailable
 
 
 class Metric(Base):
@@ -239,6 +246,9 @@ class Incident(Base, TimestampMixin):
     detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reopenings: Mapped[int] = mapped_column(Integer, default=0)
+    # V2 additions
+    resolution_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)  # automated | manual
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 Index("ix_incidents_org_state", Incident.org_id, Incident.state)
@@ -268,6 +278,10 @@ class Diagnosis(Base, TimestampMixin):
     recommended_actions: Mapped[list] = mapped_column(JSON, default=list)
     verification_steps: Mapped[list] = mapped_column(JSON, default=list)
     raw_output: Mapped[str | None] = mapped_column(Text, nullable=True)  # for audit of AI output
+    # V2 additions
+    provisional: Mapped[bool] = mapped_column(Boolean, default=False)  # rule-based placeholder
+    fallback_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    inference_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class RecoveryAction(Base, TimestampMixin):
@@ -343,3 +357,38 @@ class ChaosExperiment(Base, TimestampMixin):
     target_resource: Mapped[str] = mapped_column(String(255))
     status: Mapped[str] = mapped_column(String(30), default="running")  # running | completed | failed | rejected
     result: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class JobStatus(str, enum.Enum):
+    pending = "pending"
+    running = "running"
+    succeeded = "succeeded"
+    failed = "failed"
+    skipped = "skipped"
+
+
+class DiagnosisJob(Base, TimestampMixin):
+    """Durable AI enrichment queue. One pending job per incident at a time.
+    Claimed atomically with SELECT ... FOR UPDATE SKIP LOCKED; leases make
+    crashed workers recoverable."""
+    __tablename__ = "diagnosis_jobs"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=gen_uuid)
+    org_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("organizations.id"), index=True)
+    incident_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("incidents.id"), index=True)
+    status: Mapped[JobStatus] = mapped_column(Enum(JobStatus), default=JobStatus.pending, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_snapshot: Mapped[list] = mapped_column(JSON, default=list)
+    # Result attribution (real model/engine, actual durations)
+    engine: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    inference_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fallback_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+
+Index("ix_dj_claim", DiagnosisJob.status, DiagnosisJob.created_at)

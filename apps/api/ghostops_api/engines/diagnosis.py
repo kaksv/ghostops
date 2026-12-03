@@ -128,12 +128,23 @@ class OllamaProvider(DiagnosisProvider):
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps({
-                    "incident": {"id": str(incident.id), "type": incident.type, "summary": redact(incident.summary)},
-                    "evidence": [ {"type": e.get("type"), "observation": redact(str(e.get("observation", "")))[:1000]} for e in evidence ],
+                    "incident": {"id": str(incident.id), "type": incident.type,
+                                 "summary": redact(str(incident.summary))},
+                    "evidence": [
+                        {"type": e.get("type"),
+                         "observation": redact(str(e.get("observation", "")))[:1000],
+                         "target_id": e.get("target_id")}
+                        for e in evidence
+                    ],
                 })},
             ],
             "stream": False,
             "format": "json",
+            "options": {
+                "temperature": settings.ollama_temperature,
+                "num_ctx": settings.ollama_num_ctx,
+                "num_predict": settings.ollama_num_predict,
+            },
         }
         with httpx.Client(timeout=settings.ai_timeout_seconds) as client:
             resp = client.post(f"{settings.ollama_base_url}/api/chat", json=payload)
@@ -141,7 +152,9 @@ class OllamaProvider(DiagnosisProvider):
             content = resp.json()["message"]["content"]
         result = parse_ai_output(content)
         result.evidence = evidence or result.evidence
-        # Validated recommendation hygiene: force approval for anything not explicitly low-risk
+        # AI-recommended actions carry untrusted risk/approval fields; the
+        # control plane re-derives them. Force approval on anything not
+        # explicitly low-risk.
         for a in result.recommended_actions:
             a.requires_approval = a.requires_approval or a.risk_level != "low"
         return result
@@ -168,10 +181,10 @@ RULE_TEMPLATES = {
         "HTTP endpoint {name} is unreachable.",
         "Endpoint unreachable: network failure, proxy misconfiguration, or backend down.",
     ),
-    IncidentType.high_cpu: ("Host CPU is at {value}%.", "Sustained high CPU utilization."),
-    IncidentType.high_memory: ("Host memory is at {value}%.", "Sustained high memory utilization."),
-    IncidentType.high_disk: ("Host disk usage is at {value}%.", "Disk capacity pressure."),
-    IncidentType.host_offline: ("Host {name} stopped reporting.", "Agent heartbeat lost: host offline or network partition."),
+    IncidentType.high_cpu: ("Host {host} CPU is at {value}%.", "Sustained high CPU utilization."),
+    IncidentType.high_memory: ("Host {host} memory is at {value}%.", "Sustained high memory utilization."),
+    IncidentType.high_disk: ("Host {host} disk usage is at {value}%.", "Disk capacity pressure."),
+    IncidentType.host_offline: ("Host {host} stopped reporting.", "Agent heartbeat lost: host offline or network partition."),
 }
 
 
@@ -179,12 +192,47 @@ class RuleBasedProvider(DiagnosisProvider):
     name = "rules"
 
     def diagnose(self, incident: Incident, evidence: list[dict]) -> DiagnosisResult:
-        tmpl = RULE_TEMPLATES.get(incident.type, ("Incident {t}.", "Insufficient evidence for a specific root cause."))
-        summary = tmpl[0]
-        root = tmpl[1]
+        summary_tpl, root = RULE_TEMPLATES.get(
+            incident.type, ("Incident {t}.", "Insufficient evidence for a specific root cause.")
+        )
+        # Real values, never raw placeholders
+        name = "unknown"
+        host = "unknown host"
+        value = "n/a"
+        for e in evidence:
+            if e.get("type") == "service_ref" and e.get("name"):
+                name = e["name"]
+            if e.get("type") == "metric":
+                obs = str(e.get("observation", ""))
+                for part in obs.replace(",", " ").split():
+                    if part.startswith("cpu=") and incident.type == IncidentType.high_cpu:
+                        value = part.split("=")[1].rstrip("%")
+                    if part.startswith("mem=") and incident.type == IncidentType.high_memory:
+                        value = part.split("=")[1].rstrip("%")
+                    if part.startswith("disk=") and incident.type == IncidentType.high_disk:
+                        value = part.split("=")[1].rstrip("%")
+        if incident.type in (IncidentType.high_cpu, IncidentType.high_memory, IncidentType.high_disk):
+            # prefer the actual host metric recorded at detection time
+            for e in evidence:
+                if e.get("type") == "metric":
+                    prefix = {"high_cpu": "cpu=", "high_memory": "mem=", "high_disk": "disk="}[incident.type]
+                    obs = str(e.get("observation", ""))
+                    for part in obs.replace(",", " ").split():
+                        if part.startswith(prefix):
+                            value = part.split("=")[1].rstrip("%")
+                    break
+        if incident.type == IncidentType.host_offline:
+            for e in evidence:
+                if e.get("type") == "host_ref" and e.get("name"):
+                    host = e["name"]
         for e in evidence:
             if e.get("type") == "container_state" and "stopped" in str(e.get("observation", "")).lower():
                 root = "Container is stopped; the host and agent remain healthy."
+        if "{" in summary_tpl:
+            summary = summary_tpl.format(name=name, host=host or (name + " host"), value=value,
+                                         t=incident.type)
+        else:
+            summary = summary_tpl
         severity = "critical" if incident.type in (
             IncidentType.container_stopped, IncidentType.application_unhealthy,
             IncidentType.endpoint_unreachable, IncidentType.host_offline,
@@ -234,66 +282,158 @@ def get_provider() -> DiagnosisProvider:
     return RuleBasedProvider()
 
 
-def run_diagnosis(incident: Incident, evidence: list[dict],
-                  session) -> Diagnosis:
-    """Run AI-first with deterministic fallback. Persists a Diagnosis row and
-    PROPOSED recovery actions for any allowlisted recommendations."""
-    settings = get_settings()
-    engine_used = DiagnosisEngine.rules
-    model_name = "rule-engine"
-    raw_output: str | None = None
-    result: DiagnosisResult | None = None
+def rule_diagnosis(incident: Incident, evidence: list[dict],
+                   session, provisional: bool = True) -> Diagnosis:
+    """Create (or update) a rule-based diagnosis synchronously.
+    If provisional=True, marks it as a placeholder pending AI enrichment.
+    Called from the request path; must be fast."""
+    result = RuleBasedProvider().diagnose(incident, evidence)
+    diag = session.query(Diagnosis).filter(
+        Diagnosis.incident_id == incident.id,
+        Diagnosis.engine == DiagnosisEngine.rules,
+    ).order_by(Diagnosis.created_at.desc()).first()
 
-    if settings.ai_provider != "none":
-        try:
-            result = get_provider().diagnose(incident, evidence)
-            engine_used = DiagnosisEngine(get_provider().name)
-            model_name = settings.ollama_model if settings.ai_provider == "ollama" else settings.openai_model
-        except Exception as exc:  # noqa: BLE001 — any provider failure degrades to rules
-            log.warning("AI diagnosis failed (%s); falling back to rules", exc)
-            result = None
-    if result is None:
-        result = RuleBasedProvider().diagnose(incident, evidence)
-        engine_used = DiagnosisEngine.rules
-        model_name = "rule-engine"
-    elif engine_used != DiagnosisEngine.rules:
-        # keep raw output only for AI runs, for audit
-        raw_output = result.model_dump_json()
+    if diag is None:
+        diag = Diagnosis(
+            incident_id=incident.id,
+            engine=DiagnosisEngine.rules,
+            model_name="rule-engine",
+        )
+        session.add(diag)
 
-    diag = Diagnosis(
-        incident_id=incident.id,
-        engine=engine_used,
-        model_name=model_name,
-        summary=result.summary,
-        severity=result.severity,
-        probable_root_cause=result.probable_root_cause,
-        confidence=result.confidence,
-        evidence=result.evidence,
-        alternative_causes=result.alternative_causes,
-        recommended_actions=[a.model_dump() for a in result.recommended_actions],
-        verification_steps=result.verification_steps,
-        raw_output=raw_output,
-    )
-    session.add(diag)
+    diag.provisional = provisional
+    diag.summary = result.summary
+    diag.severity = result.severity
+    diag.probable_root_cause = result.probable_root_cause
+    diag.confidence = result.confidence
+    diag.evidence = result.evidence
+    diag.alternative_causes = result.alternative_causes
+    diag.recommended_actions = [a.model_dump() for a in result.recommended_actions]
+    diag.verification_steps = result.verification_steps
     session.flush()
 
-    # Create recovery actions from allowlisted recommendations
-    for a in result.recommended_actions:
-        svc = session.get(Service, a.target_id)
-        if svc is None or svc.org_id != incident.org_id:
-            log.warning("recommended target %s not found in org; skipping", a.target_id)
+    # Create recovery actions from rule recommendations if none exist yet
+    _create_recovery_actions(session, incident, result.recommended_actions, diag)
+    return diag
+
+
+def run_ai_diagnosis(session, job, incident: Incident, evidence: list[dict]) -> Diagnosis:
+    """Run the AI provider for a claimed job. Called from the worker; no
+    DB session is held during inference.  Returns the new/updated Diagnosis."""
+    import time
+    settings = get_settings()
+    t0 = time.monotonic()
+
+    result = OllamaProvider().diagnose(incident, evidence)
+    inference_ms = int((time.monotonic() - t0) * 1000)
+    model = settings.ollama_model
+
+    # Find and replace the provisional rule diagnosis, or create a new one.
+    diag = session.query(Diagnosis).filter(
+        Diagnosis.incident_id == incident.id,
+    ).order_by(Diagnosis.created_at.desc()).first()
+
+    if diag is not None and diag.provisional:
+        diag.engine = DiagnosisEngine.ai_ollama
+        diag.model_name = model
+        diag.provisional = False
+        diag.inference_ms = inference_ms
+        diag.summary = result.summary
+        diag.severity = result.severity
+        diag.probable_root_cause = result.probable_root_cause
+        diag.confidence = result.confidence
+        diag.evidence = result.evidence
+        diag.alternative_causes = result.alternative_causes
+        diag.recommended_actions = [a.model_dump() for a in result.recommended_actions]
+        diag.verification_steps = result.verification_steps
+        diag.raw_output = result.model_dump_json()
+    else:
+        diag = Diagnosis(
+            incident_id=incident.id,
+            engine=DiagnosisEngine.ai_ollama,
+            model_name=model,
+            provisional=False,
+            inference_ms=inference_ms,
+            summary=result.summary,
+            severity=result.severity,
+            probable_root_cause=result.probable_root_cause,
+            confidence=result.confidence,
+            evidence=result.evidence,
+            alternative_causes=result.alternative_causes,
+            recommended_actions=[a.model_dump() for a in result.recommended_actions],
+            verification_steps=result.verification_steps,
+            raw_output=result.model_dump_json(),
+        )
+        session.add(diag)
+    session.flush()
+    _create_recovery_actions(session, incident, result.recommended_actions, diag)
+    return diag
+
+
+def _create_recovery_actions(session, incident: Incident,
+                              actions: list, diag: Diagnosis) -> None:
+    """Create recovery actions from allowlisted recommendations if none exist
+    for this incident yet. Targets are resolved from real Service inventory;
+    AI-suggested targets that don't match are logged and ignored."""
+    from ..models import RecoveryAction, RecoveryState, Service
+    existing = session.query(RecoveryAction).filter(
+        RecoveryAction.incident_id == incident.id).count()
+    if existing > 0:
+        return
+
+    for a in actions:
+        if isinstance(a, dict):
+            target_id = a.get("target_id") or a.get("params", {}).get("container", "")
+            action_type_str = a.get("action_type", "")
+            risk = a.get("risk_level", "low")
+            requires_approval = a.get("requires_approval", True)
+            params = a.get("params", {})
+        else:
+            target_id = a.target_id
+            action_type_str = a.action_type.value if hasattr(a.action_type, "value") else a.action_type
+            risk = a.risk_level
+            requires_approval = a.requires_approval
+            params = getattr(a, "params", {}) or {}
+
+        from ..models import ActionType
+        try:
+            action_type = ActionType(action_type_str)
+        except ValueError:
+            log.warning("rejected unknown action type %r from diagnosis", action_type_str)
             continue
+        if action_type not in ALLOWED_ACTION_TYPES_MVP:
+            log.warning("rejected non-allowlisted action %r", action_type)
+            continue
+
+        # Resolve target from real inventory (never trust AI-provided container names directly)
+        svc = session.get(Service, target_id) if target_id else None
+        if svc is None:
+            # Try service_key match (incident's service)
+            if incident.service_id:
+                svc = session.get(Service, incident.service_id)
+        if svc is None or svc.org_id != incident.org_id:
+            log.warning("diagnosis target %r not found in org inventory", target_id)
+            continue
+
+        from ..models import RecoveryAction, RecoveryState
+        from ..models import ALLOWED_ACTION_TYPES_MVP as _M
         action = RecoveryAction(
             org_id=incident.org_id,
             incident_id=incident.id,
             diagnosis_id=diag.id,
-            action_type=a.action_type,
+            action_type=action_type,
             target_service_id=svc.id,
-            state=RecoveryState.pending_approval if svc and a.requires_approval else RecoveryState.proposed,
-            params=a.params or {"container": svc.service_key},
-            risk_level=a.risk_level,
-            requires_approval=a.requires_approval,
-            proposed_by=engine_used.value,
+            state=RecoveryState.pending_approval if requires_approval else RecoveryState.proposed,
+            params=params or {"container": svc.service_key},
+            risk_level=risk,
+            requires_approval=requires_approval,
+            proposed_by=diag.engine.value,
         )
         session.add(action)
-    return diag
+
+
+def run_diagnosis(incident: Incident, evidence: list[dict], session) -> Diagnosis:
+    """Legacy sync entry point for compatibility. Used by existing orchestrator;
+    produces a rule-based provisional diagnosis. AI enrichment is enqueued by
+    the orchestrator separately."""
+    return rule_diagnosis(incident, evidence, session, provisional=True)

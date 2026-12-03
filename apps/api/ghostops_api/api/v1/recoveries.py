@@ -16,7 +16,6 @@ from ...engines.recovery import (
 )
 from ...models import (
     Agent,
-    Diagnosis,
     Host,
     Incident,
     IncidentState,

@@ -88,7 +88,13 @@ def dashboard(auth: CurrentAuth, session: Session = Depends(get_session)):
         "hosts": [
             {"id": str(h.id), "hostname": h.hostname, "status": h.status.value,
              "cpu": h.cpu_percent, "mem": h.mem_percent, "disk": h.disk_percent,
-             "os": h.os_info}
+             "os": h.os_info,
+             "telemetry_psutil": h.telemetry_psutil,
+             "telemetry_docker": h.telemetry_docker,
+             "last_heartbeat": (
+                 session.get(Agent, h.agent_id).last_heartbeat.isoformat()
+                 if h.agent_id and session.get(Agent, h.agent_id) and
+                    session.get(Agent, h.agent_id).last_heartbeat else None)}
             for h in hosts
         ],
     }

@@ -4,73 +4,80 @@ Architecture: **Vercel** (frontend) + **VPS** (API, Postgres, Ollama, agent, Cha
 
 ```
 Browser → https://<vercel-domain>  (Next.js, static + client-side)
-Browser → https://api.<your-domain>  (Nginx TLS) → 127.0.0.1:8000 (FastAPI in Docker)
+Browser → https://ghostops-api.duckdns.org/api/v1  (Nginx TLS) → 127.0.0.1:8100 (FastAPI)
 GhostAgent (on the VPS) → http://api:8000 (internal, outbound-from-agent pattern)
+Worker (AI enrichment) → http://deephost-ollama-1:11434 (shared network, qwen2.5:1.5b)
 Ollama, Postgres: compose-internal only, never published.
 ```
 
 ## 1. Push to GitHub
 
 ```bash
-git remote add origin git@github.com:kaksv/ghostops.git
-git push -u origin main
+git push origin main
 ```
 
-`main` should contain everything except `.env` (git-ignored). CI runs the API/agent/web
-jobs on every push; the deploy workflow (`.github/workflows/deploy.yml`) ships to the VPS
-once the secrets below are configured.
+## 2. VPS upgrade (existing database, existing ports — never touch DeepSeek/Logos)
 
-## 2. VPS (Ubuntu 24.04)
+On the VPS as the deploy user, with `/opt/ghostops` already cloned:
 
-1. Point DNS: `api.<your-domain>` → VPS IP.
-2. As root: `bash infrastructure/vps-setup.sh api.<your-domain> https://<vercel-domain>`
-   (installs Docker, Nginx, Certbot TLS, UFW: only 22/80/443 open).
-3. `git clone https://github.com/kaksv/ghostops.git /opt/ghostops && cd /opt/ghostops`
-4. `cp .env.example .env` and set:
-   - `POSTGRES_PASSWORD` (strong random)
-   - `GHOSTOPS_JWT_SECRET` (64+ random chars — required in production)
-   - `GHOSTOPS_DEMO_EMAIL` / `GHOSTOPS_DEMO_PASSWORD` (your admin login)
-   - edit `GHOSTOPS_CORS_ORIGINS` in `docker-compose.prod.yml` to your Vercel URL
-5. `docker compose -f docker-compose.prod.yml --env-file .env up -d --build`
-6. `docker compose -f docker-compose.prod.yml exec ollama ollama pull llama3.2`
+```bash
+cd /opt/ghostops
+git pull --ff-only origin main
 
-Verify: `curl https://api.<your-domain>/api/v1/health` → `{"status":"ok"}`.
+# 1. Backup (before anything else)
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_dump -U ghostops ghostops | gzip > ~/ghostops-backup-$(date +%F).sql.gz
 
-Notes:
-- Postgres and Ollama are **not published**; only the API's port is on loopback behind Nginx.
-- The socket-proxy and chaos-harness stay inside the compose network / loopback. The
-  harness must never be published publicly.
-- After first login, set `GHOSTOPS_BOOTSTRAP=0` in `.env` and restart the api service
-  so no further enrollment tokens are auto-issued.
+# 2. Additive V2 migration (idempotent; old code ignores new columns)
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  psql -U ghostops ghostops < scripts/migrate_v2.sql
 
-## 3. GitHub Actions deploy secrets
+# 3. Rolling restart with the VPS overlay (api on 8100, worker, shared Ollama)
+docker compose -f docker-compose.prod.yml -f docker-compose.vps.yml \
+  --env-file .env up -d --build
 
-Repo → Settings → Secrets and variables → Actions:
-- `VPS_HOST` — VPS IP or hostname
-- `VPS_USER` — deploy user (e.g. `deploy`, member of the `docker` group)
-- `VPS_SSH_KEY` — private key of that user
+# 4. Health checks
+curl -s localhost:8100/api/v1/health
+docker compose -f docker-compose.prod.yml logs -f worker
+```
 
-Every push to `main` then runs: `git pull` + `docker compose up -d --build` on the VPS.
+The overlay:
+- keeps the API on **port 8100** (base file published 8000 on loopback; the override
+  re-maps to 8100 — confirm no double-publish, Docker merges `ports` by replacing),
+- points AI at `http://deephost-ollama-1:11434` with model `qwen2.5:1.5b`
+  (temperature 0.1, num_ctx 4096, num_predict 512, timeout 120s, concurrency 1),
+- joins `deephost_deephost_net` **only** to reach Ollama; GhostOps never creates,
+  stops or modifies anything on that network (DeepSeek, Logos untouched).
 
-## 4. Vercel (frontend)
+## 3. Vercel (frontend)
 
-1. Vercel → Add New Project → import `kaksv/ghostops`.
-2. Root Directory: `apps/web`. Framework preset: Next.js (auto-detected).
-3. Environment variable: `NEXT_PUBLIC_API_URL = https://api.<your-domain>/api/v1`
-   (Production + Preview).
-4. Deploy.
+Root Directory: `apps/web`; env `NEXT_PUBLIC_API_URL=https://ghostops-api.duckdns.org/api/v1`.
 
-The frontend is fully client-side for API calls, so no server-side API URL is needed.
+## 4. Rollback
 
-## 5. Local development
+```bash
+cd /opt/ghostops
+git checkout <previous-tag>
+docker compose -f docker-compose.prod.yml -f docker-compose.vps.yml \
+  --env-file .env up -d --build
+# V2 migration is additive-only; the previous version ignores the new columns.
+# Database restore only if data loss occurred:
+docker compose exec -T postgres psql -U ghostops ghostops \
+  < ~/ghostops-backup-<date>.sql.gz
+```
 
-Keep using `docker-compose.yml` (demo profile) locally: Postgres on 5432, API on 8000,
-`pnpm dev` for the web app, agent in-compose. The demo compose publishes the API on
-localhost only.
+## 5. Operations
 
-## 6. Operations
+- Worker logs: `docker compose logs -f worker` — look for
+  `AI diagnosis for incident <id> completed in <ms>`.
+- Queue depth: `SELECT status, count(*) FROM diagnosis_jobs GROUP BY status;`
+  (psql inside the postgres container).
+- Heartbeat latency is now decoupled from AI: agents get sub-2s responses even
+  while qwen2.5:1.5b is inferring.
+- After first login, set `GHOSTOPS_BOOTSTRAP=0` and restart the api service.
 
-- Logs: `docker compose -f docker-compose.prod.yml logs -f api`
-- Backup: `docker compose exec postgres pg_dump -U ghostops ghostops | gzip > backup.sql.gz`
-- Agent credentials: rotate via Settings → generate enrollment token (docs/security.md).
-- Ollama model change: `GHOSTOPS_OLLAMA_MODEL` in `.env` + `ollama pull <model>`.
+## 6. Local development
+
+`docker-compose.yml` (demo) + `cd apps/web && pnpm dev`. The local stack also
+runs a worker service (see compose) so AI enrichment works locally with a
+local Ollama.

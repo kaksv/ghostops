@@ -96,17 +96,21 @@ class AgentRuntime:
     def collect(self) -> dict:
         host = collect_host()
         try:
-            containers = collect_containers(
+            result = collect_containers(
                 self.docker, self.config.watch_containers,
                 {name: url for name, url in self.config.http_checks
                  if name in self.config.watch_containers},
             )
-        except Exception:  # noqa: BLE001 — telemetry collection must never crash the agent
+            containers = result.get("containers", [])
+            docker_available = result.get("docker_available", True)
+        except Exception:  # noqa: BLE001 — collection must never crash the agent
             containers = []
+            docker_available = False
         http_checks = collect_http_checks(self.config.http_checks)
         return {
             "agent_version": __version__,
             **host,
+            "docker_available": docker_available,
             "containers": containers,
             "http_checks": http_checks,
         }
@@ -198,6 +202,9 @@ class AgentRuntime:
 
     # -- main loop ------------------------------------------------------------
     def run(self) -> None:
+        # Prime the psutil CPU counter so the first heartbeat is non-blocking.
+        from .collectors import prime_cpu
+        prime_cpu()
         if not self.token and self.config.enrollment_token:
             while not self.enroll():
                 print("[ghost-agent] enrollment failed; retrying with backoff")
