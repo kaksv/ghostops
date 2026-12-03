@@ -1,0 +1,16 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Ruff lint on Python save",
+      "description": "Run ruff check on saved Python files in the API and agent packages",
+      "trigger": "PostFileSave",
+      "matcher": "\\.py$",
+      "action": {
+        "type": "command",
+        "command": "cd apps/api && uvx ruff check --quiet $(git diff --name-only --cached 2>/dev/null | grep '\\.py$' | head -5) 2>/dev/null || true",
+        "timeout": 30
+      }
+    }
+  ]
+}

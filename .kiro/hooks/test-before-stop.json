@@ -1,0 +1,14 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Run backend tests before session stop",
+      "trigger": "Stop",
+      "action": {
+        "type": "command",
+        "command": "cd apps/api && rm -f /tmp/ghostops-test.db && uv run pytest tests/ -q 2>&1 | tail -3",
+        "timeout": 180
+      }
+    }
+  ]
+}

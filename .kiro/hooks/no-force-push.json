@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Block destructive git commands",
+      "description": "Prevent force pushes, hard resets and branch deletion in sessions",
+      "trigger": "PreToolUse",
+      "matcher": "execute_bash",
+      "action": {
+        "type": "agent",
+        "prompt": "Before running any git command, verify it is not a force push, hard reset, branch deletion or history rewrite. If the requested command is destructive, ask the user for explicit confirmation first."
+      }
+    }
+  ]
+}
