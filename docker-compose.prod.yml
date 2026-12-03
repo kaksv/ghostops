@@ -1,0 +1,123 @@
+# Production compose for the VPS: API stack only.
+# The frontend lives on Vercel. The web service is intentionally absent.
+# Run: docker compose -f docker-compose.prod.yml --env-file /opt/ghostops/.env up -d --build
+
+name: ghostops
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ghostops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ghostops
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # NOT published to the host: reachable only inside the compose network.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ghostops"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollamadata:/root/.ollama
+    # Not published; only the api container talks to it.
+
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      POST: 1
+      IMAGES: 0
+      BUILD: 0
+      EXEC: 0
+      SWARM: 0
+      SYSTEM: 0
+      VOLUMES: 0
+      NETWORKS: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    # loopback only, for debugging from the VPS itself
+    ports:
+      - "127.0.0.1:2375:2375"
+
+  api:
+    build: ./apps/api
+    restart: unless-stopped
+    environment:
+      GHOSTOPS_ENVIRONMENT: production
+      GHOSTOPS_DATABASE_URL: postgresql+psycopg://ghostops:${POSTGRES_PASSWORD}@postgres:5432/ghostops
+      GHOSTOPS_JWT_SECRET: ${GHOSTOPS_JWT_SECRET:?set a long random string in .env}
+      GHOSTOPS_CORS_ORIGINS: '["https://ghostops.vercel.app"]'  # <- replace with your real Vercel URL
+      GHOSTOPS_AI_PROVIDER: ${GHOSTOPS_AI_PROVIDER:-ollama}
+      GHOSTOPS_OLLAMA_BASE_URL: http://ollama:11434
+      GHOSTOPS_OLLAMA_MODEL: ${GHOSTOPS_OLLAMA_MODEL:-llama3.2}
+      GHOSTOPS_BOOTSTRAP: ${GHOSTOPS_BOOTSTRAP:-1}
+      GHOSTOPS_DEMO_EMAIL: ${GHOSTOPS_DEMO_EMAIL:-admin@yourdomain.com}
+      GHOSTOPS_DEMO_PASSWORD: ${GHOSTOPS_DEMO_PASSWORD:?set in .env}
+      GHOSTOPS_ENROLLMENT_OUT: /data/enrollment-token
+    volumes:
+      - shared:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"   # only Nginx (on the VPS) reaches the API
+
+  chaos-harness:
+    build: ./chaos-lab/harness
+    restart: unless-stopped
+    environment:
+      CHAOS_DOCKER_HOST: unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # internal only — the api container talks to it over the compose network
+
+  demo-api:
+    build: ./chaos-lab/demo-api
+    restart: unless-stopped
+    labels:
+      ghostops.chaos-allowed: "true"
+    ports:
+      - "127.0.0.1:18080:8000"
+
+  demo-worker:
+    build: ./chaos-lab/demo-worker
+    restart: unless-stopped
+    labels:
+      ghostops.chaos-allowed: "true"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  agent:
+    build: ./agents/ghost-agent
+    restart: unless-stopped
+    environment:
+      GHOSTOPS_CONTROL_PLANE_URL: http://api:8000/api/v1
+      GHOSTOPS_ENROLLMENT_TOKEN_FILE: /data/enrollment-token
+      GHOSTOPS_AGENT_NAME: vps-agent-1
+      GHOSTOPS_INTERVAL: "5"
+      GHOSTOPS_DOCKER_HOST: tcp://socket-proxy:2375
+      GHOSTOPS_WATCH_CONTAINERS: demo-api,demo-worker
+      GHOSTOPS_HTTP_CHECKS: demo-api=http://demo-api:8000/health
+      GHOSTOPS_TOKEN_FILE: /data/agent-token
+    volumes:
+      - shared:/data
+    depends_on:
+      - api
+      - socket-proxy
+      - demo-api
+
+volumes:
+  pgdata:
+  ollamadata:
+  shared:
